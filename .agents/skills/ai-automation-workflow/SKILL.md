@@ -7,6 +7,8 @@ description: 在已授权 GitHub 项目中接入或执行 AI Automation Workflow
 
 先确认目标仓、范围、默认分支、真实执行身份和当前任务。首次接入或配置有变，先执行[接入 Agent 操作手册](references/repository-onboarding.md)。由接入 Agent 配置权限、Actions 或其他 CI、评审派发和回传，运行测试并留证。平台要求所有者批准时，给出仓、操作和最小权限，获批后自行继续。
 
+现行操作规则以本 Skill 和接入手册为准；每仓实际部署与验收状态写入接入记录。`docs/ai-automation-workflow/PROPOSAL.md` 和 `COVERAGE.md` 保留历史方案与试跑快照，不据其旧状态判断当前能力。更新本仓 Skill 不会自动更新其他仓固定安装的版本；升级时记录目标版本并重新验证受影响的入口。
+
 ## 谁写，谁审
 
 每个任务开始时分别记录**任务入口、实际实现方、独立评审方、合并决定人**。同一仓可以从 Cursor、Codex 或 Grok 发起任务，接入试跑时的分工只适用于该次试跑。分支由实际实现方维护。每个 Issue、PR 和评论按各自的实际产出方派给独立评审方。
@@ -38,6 +40,8 @@ description: 在已授权 GitHub 项目中接入或执行 AI Automation Workflow
 | **PR 正文与代码** | 从最新默认分支开工作分支。实现方在要推送的提交运行真实验收，在 PR 关联 Issue 或写明豁免，附完整 head 和实际结果。评审方核对说明、差异、测试和证据。在 GitHub 重读 PR 与正式 Review，要求 `review.commit_id == pr.head.sha`。独立评审方为 Codex 且无发现时，也可采用可信身份的同 SHA 已完成 Summary。独立评审方为 Cursor 时，须有 Cursor 的正式 Review。当前 SHA 上同时出现的 Codex 自动评审也须完成。每次推送重新验收、评审和检查 CI；只改 PR 说明但改变范围或验收时也重审该版说明。 |
 | **PR 普通评论** | 核对会话评论的 ID、原文版本、作者和适用 head。对方处理验收变更、补证、反驳、裁决等实质内容并引用原评论回复。普通评论本身不充当正式 PR Review。Codex Summary 原地编辑时只读取可信作者、`codex-review-state:v1` 中代码评审的 `commit_sha`、`status` 和发现情况；`completed` 且 SHA 相符才是完成信号。 |
 | **PR 行内评论与线程回复** | 对方读取线程、原评论及编辑版本，区分原始提交与当前适用位置。对具体缺陷修复并在原线程贴 SHA 和证据，或附理由反驳。评审方在原线程复判。核对线程是否过时、已处理及当前 head 的正式评审；单条行内留言或表情都不足以通过 PR。 |
+
+正式 Review 按 GitHub 返回的对象验收，不按工具名称判断。平台可通过原生行内评审功能生成正文为空的 `COMMENTED` Review：须读回 Review 的可信作者、已提交状态、`commit_id`，并沿 `pull_request_review_id` 核对关联评论中的完整审查结论及依据。只有这组证据符合当前仓规则，才算独立评审；普通会话评论或未提交的 `PENDING` Review 不算。`COMMENTED` 不替代分支保护要求的 `APPROVED`。具体操作与已验证例子见[接入手册](references/repository-onboarding.md#41-验证评审入口)。
 
 需要可复算的版本时，将 GitHub 返回的单个对象 JSON 送入包内的[内容版本命令](scripts/review_version.py)：`python3 scripts/review_version.py issue` 取标题与正文，`python3 scripts/review_version.py comment` 取评论正文。在技能目录运行。把输出与仓库 ID、对象类型/ID、适用 head 一同登记。仅评论数量或活动时间改变时，保留先前的正文评审。
 
