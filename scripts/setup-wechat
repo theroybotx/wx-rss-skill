@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+  printf 'setup-wechat: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: setup-wechat [--download-only [DIRECTORY]]
+
+Install Tencent WeChat on Ubuntu amd64 using apt, or keep the verified DEB
+in DIRECTORY (default: current directory). Downloading requires Node.js
+20.18.1 or later and npm. The article reader uses X11.
+EOF
+}
+
+download_only=false
+case "${1-}" in
+  -h|--help) usage; exit 0 ;;
+  --download-only)
+    [[ $# -le 2 ]] || fail 'Expected --download-only [DIRECTORY].'
+    download_only=true
+    output_dir=$(cd -- "${2-.}" && pwd -P) || fail 'The output directory must exist.'
+    ;;
+  '') [[ $# -eq 0 ]] || fail 'Run setup-wechat --help for usage.' ;;
+  *) fail 'Run setup-wechat --help for usage.' ;;
+esac
+
+[[ -r /etc/os-release ]] || fail 'This installer supports Ubuntu amd64.'
+. /etc/os-release
+[[ ${ID-} == ubuntu && $(dpkg --print-architecture) == amd64 ]] ||
+  fail 'This installer supports Ubuntu amd64.'
+
+installed_version() {
+  local status version
+  read -r status version < <(dpkg-query -W -f='${db:Status-Status} ${Version}\n' wechat:amd64 2>/dev/null) || return 1
+  [[ $status == installed && -x /usr/bin/wechat ]] && printf '%s\n' "$version"
+}
+
+if ! $download_only && version=$(installed_version); then
+  printf 'WeChat %s is installed.\n' "$version"
+  exit 0
+fi
+
+for tool in curl node npm dpkg-deb; do
+  command -v "$tool" >/dev/null || fail "Install $tool before running setup-wechat."
+done
+
+filename=WeChatLinux_x86_64.deb
+landing_url=https://linux.weixin.qq.com/
+download_url="https://dldir1v6.qq.com/weixin/Universal/Linux/$filename"
+if $download_only; then
+  output="$output_dir/$filename"
+  [[ ! -e $output && ! -L $output ]] || fail "Already exists: $output"
+  work=$(mktemp -d -- "$output_dir/.setup-wechat.XXXXXXXX")
+else
+  work=$(mktemp -d -- /tmp/setup-wechat.XXXXXXXX)
+fi
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+curl --disable --fail --silent --show-error --proto '=https' \
+  --connect-timeout 10 --max-time 30 --retry 2 --output "$work/landing.html" "$landing_url"
+grep -Fq "href=\"$download_url\"" "$work/landing.html" ||
+  fail 'The expected DEB link is absent from the Tencent download page.'
+
+deb="$work/$filename"
+(
+  cd -- "$work"
+  npm install --prefix "$work" --registry https://registry.npmjs.org --cache "$work/npm-cache" \
+    --engine-strict --no-save --no-package-lock --ignore-scripts --no-audit --no-fund \
+    --no-update-notifier \
+    --fetch-retries 2 --fetch-timeout 30000 @jackwener/opencli@2.0.3 >&2
+  node --input-type=module - "$download_url" "$deb" <<'EOF'
+import { httpDownload } from '@jackwener/opencli/download';
+
+const [url, destination] = process.argv.slice(2);
+const result = await httpDownload(url, destination, { maxRedirects: 0, timeout: 60_000 });
+if (!result.success) {
+  console.error(`setup-wechat: Tencent download failed (${result.error}).`);
+  process.exitCode = 1;
+}
+EOF
+)
+
+metadata=$(dpkg-deb --show --showformat='${Package}\t${Architecture}\t${Version}' "$deb") ||
+  fail 'The downloaded file is not a readable DEB.'
+IFS=$'\t' read -r package architecture version <<< "$metadata"
+[[ $package == wechat && $architecture == amd64 ]] && dpkg --validate-version "$version" ||
+  fail 'The DEB does not identify an amd64 WeChat package with a valid version.'
+printf 'Verified Tencent DEB metadata for WeChat %s (amd64).\n' "$version" >&2
+
+if $download_only; then
+  ln -T -- "$deb" "$output" || fail "Could not save the DEB to $output."
+  printf '%s\n' "$output"
+  exit 0
+fi
+
+# Let apt's unprivileged download user read the local package.
+chmod 711 "$work"
+chmod 644 "$deb"
+apt_install=(/usr/bin/apt-get --yes --no-remove install -- "$deb")
+if (( EUID == 0 )); then
+  "${apt_install[@]}"
+elif command -v pkexec >/dev/null; then
+  pkexec "${apt_install[@]}"
+else
+  sudo "${apt_install[@]}"
+fi
+version=$(installed_version) || fail 'The WeChat package or launcher is missing after apt completed.'
+printf 'WeChat %s is installed.\n' "$version"
