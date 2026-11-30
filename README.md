@@ -4,7 +4,7 @@
 
 ## 使用
 
-需要 Ubuntu amd64 的 X11 桌面，以及能在同一用户会话中运行 Shell、查看截图的 Agent。已在 Ubuntu 24.04 上用 Codex 和 Grok Bot 实测。首次使用时，技能可通过 OpenCLI 下载腾讯官方微信安装包，由系统安装，再由用户扫码确认登录。后续调用复用已有会话。
+需要 Ubuntu amd64 的 X11 桌面，以及获准在同一用户会话中运行 Shell、查看文章窗口的 Agent。Skill 先只读检查，只在已有、已登录的微信会话中查文。若检查发现未安装，会提示你自行从微信 Linux 官网安装后重试；若未登录或登录已过期，会提示你自行打开客户端并扫码登录后重试。仅在托盘或无法确认状态时，请自行显示主窗口，确认搜索栏可用后重试。
 
 克隆时使用技能名作为本地目录名，便于宿主识别。
 
@@ -12,7 +12,7 @@
 git clone https://github.com/theroybotx/wx-rss-skill.git wechat-article-reader
 ```
 
-将该目录放入宿主的技能目录，或让 Agent 读取目录里的 `SKILL.md`。[技能入口](SKILL.md) · [依赖与安装步骤](references/linux.md)
+将该目录放入宿主的技能目录，或让 Agent 读取目录里的 `SKILL.md`。[技能入口](SKILL.md) · [Linux 桌面要求与命令](references/linux.md)
 
 - “给我 CVer 最新一篇的微信原文链接。” 默认取最近一次推送的头条，跳过置顶文章。
 - “把这个公众号最新一期的所有文章列出来。” 返回同一批推送中的每篇文章。
@@ -20,10 +20,9 @@ git clone https://github.com/theroybotx/wx-rss-skill.git wechat-article-reader
 
 ## 运行测试
 
-在仓库根目录运行。测试使用合成文章和剪贴板数据，无需微信账号。完整运行 HTML 转换测试需要 Node.js 和 npm 安装的 OpenCLI 2.0.3；缺少任一项时，这项测试会跳过。
+在仓库根目录运行。测试使用模拟的窗口和登录状态、合成文章及剪贴板数据，无需微信账号。HTML 转换测试需要 PATH 中已有 Node.js 和 OpenCLI 2.0.3，缺少依赖时会跳过。CI 提供这两项依赖。
 
 ```bash
-bash -n scripts/setup-wechat
 node --check scripts/clipboard_markdown.cjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 ```

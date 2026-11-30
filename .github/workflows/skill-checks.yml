@@ -30,6 +30,5 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           command -v opencli
-          bash -n scripts/setup-wechat
           node --check scripts/clipboard_markdown.cjs
           python3 -m unittest discover -s tests -v
