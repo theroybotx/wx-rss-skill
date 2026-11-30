@@ -18,9 +18,24 @@ def output(*args):
     return subprocess.check_output(args, text=True, env={**os.environ, "LC_ALL": "C"})
 
 
-def session():
-    if not os.environ.get("DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
-        raise ValueError("An authorized X11 desktop session is required")
+def unconfirmed(reason, message, **details):
+    return {"status": "unconfirmed", "reason": reason, "message": message, **details}
+
+
+def session_problem():
+    if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+        return unconfirmed(
+            "wayland",
+            "当前使用 Wayland。请保存工作后自行注销，在 Ubuntu 登录界面的齿轮菜单中选择可用的 Xorg 会话，"
+            "再登录同一用户。在图形终端用 echo \"$XDG_SESSION_TYPE\" 确认为 x11，从该终端启动已授权宿主后重试。",
+        )
+    if not os.environ.get("DISPLAY"):
+        return unconfirmed(
+            "no_display",
+            "当前 Shell 没有 DISPLAY。请在目标 Ubuntu 桌面以运行微信的普通用户打开图形终端，"
+            "确认 echo \"$DISPLAY\" 有输出且 xwininfo -root -stats 成功。从该终端启动已授权宿主，"
+            "或将远端执行连接到这个现有会话后重试。",
+        )
 
 
 NATIVE = {"wechat", "weixin"}
@@ -67,14 +82,47 @@ def valid_url(value):
     return u.path in ("/s", "/s/") and {"__biz", "mid", "idx"} <= parse_qs(u.query).keys()
 
 
+def missing_desktop_dependencies():
+    missing = []
+    if not shutil.which("xprop"):
+        missing.append("xprop（x11-utils）")
+    try:
+        import gi
+
+        for namespace in ("Gtk", "Gdk", "GdkX11"):
+            gi.require_version(namespace, "3.0")
+    except (ImportError, ValueError):
+        missing.append("系统 Python 的 GTK 3 绑定（python3-gi、gir1.2-gtk-3.0）")
+    for library, package in (("libX11.so.6", "libx11-6"), ("libXtst.so.6", "libxtst6")):
+        try:
+            C.CDLL(library)
+        except OSError:
+            missing.append(f"{library}（{package}）")
+    return missing
+
+
 def preflight(search_window, login_window):
     """Cross-check a fresh, non-image observation against visible native windows."""
-    launcher = shutil.which("wechat") or shutil.which("weixin") or shutil.which("wechat", path="/usr/bin")
+    problem = session_problem()
+    if problem:
+        return problem
     try:
-        session()
         rows = windows()
+    except FileNotFoundError:
+        return unconfirmed(
+            "missing_xwininfo",
+            "找不到窗口查询工具 xwininfo。请在目标 Ubuntu 的软件包管理工具中安装 x11-utils，或请管理员安装。"
+            "从同一图形终端用 command -v xwininfo 和 xwininfo -root -stats 验证后重试。",
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {"status": "unconfirmed", "message": "请在已授权的 X11 桌面会话中重试。"}
+        return unconfirmed(
+            "x11_query_failed",
+            "X11 窗口查询失败。请在目标桌面以运行微信的同一普通用户打开图形终端，"
+            "确认 echo \"$DISPLAY\" 有输出，运行 xwininfo -root -stats。查询成功后从该终端启动已授权宿主，"
+            "或将远端执行重新连接到同一桌面后重试。若图形终端也失败，请核对 X11 会话，必要时保存工作、"
+            "重新登录该 Xorg 桌面或请桌面管理员恢复访问，再运行同一查询。",
+        )
+    launcher = shutil.which("wechat") or shutil.which("weixin") or shutil.which("wechat", path="/usr/bin")
     if not (rows or launcher or search_window or login_window):
         return {
             "status": "not_installed",
@@ -84,12 +132,21 @@ def preflight(search_window, login_window):
     if login_window and search_window is None and login_window.lower() in visible:
         return {"status": "login_required", "message": "请自行打开微信客户端，扫码登录后重试。"}
     if search_window and login_window is None and search_window.lower() in visible:
+        missing = missing_desktop_dependencies()
+        if missing:
+            return unconfirmed(
+                "missing_desktop_dependency",
+                "请自行在目标 Ubuntu 桌面准备这些查文组件：" + "、".join(missing)
+                + "。从同一图形终端重跑 scripts/desktop.py preflight，确认当前搜索栏并复查依赖后重试。",
+                missing=missing,
+            )
         return {"status": "ready", "window": search_window.lower()}
-    return {
-        "status": "unconfirmed",
-        "windows": visible,
-        "message": "请自行显示已授权的微信主窗口，确认搜索栏可用后重试。",
-    }
+    return unconfirmed(
+        "window_unconfirmed",
+        "请自行显示已授权的微信主窗口，确认当前搜索栏是否可用。重新运行 scripts/desktop.py preflight，"
+        "用当次对应的可见主窗口 ID 核对后重试。",
+        windows=visible,
+    )
 
 
 def write_private(path, data):
@@ -141,7 +198,9 @@ def main():
         if result["status"] != "ready":
             sys.exit(1)
         return
-    session()
+    problem = session_problem()
+    if problem:
+        raise ValueError(problem["message"])
     rows = windows()
     if args.action == "list":
         print(json.dumps(rows))
@@ -156,19 +215,13 @@ def main():
         raise ValueError("Select the verified public article reader window")
     if args.action == "key" and args.value == "Ctrl+w" and app in ("wechat", "weixin"):
         raise ValueError("Close only an owned reader tab, use Escape in the main window")
-    wid = int(args.window, 16)
     x, y, w, h = geometry(args.window)
-    import gi
-
-    gi.require_version("Gdk", "3.0")
-    gi.require_version("Gtk", "3.0")
-    from gi.repository import Gdk, GdkX11, Gtk
-
-    display = Gdk.Display.get_default()
-    if not display:
-        raise ValueError("Cannot connect to the target X11 display")
-    window = GdkX11.X11Window.foreign_new_for_display(display, wid)
     if args.action == "shot":
+        if not shutil.which("import"):
+            raise ValueError(
+                "截图需要 ImageMagick 的 import 命令。可用宿主已有的观察能力查看已确认的搜索或文章窗口；"
+                "如需使用此命令，请自行准备 imagemagick，以 command -v import 确认后重试。"
+            )
         if args.width < 1 or args.width > 8192:
             raise ValueError("Invalid screenshot width")
         cmd = ["import", "-window", args.window]
@@ -184,6 +237,16 @@ def main():
         cmd.extend(["-resize", f"{args.width}x", "png:-"])
         write_private(args.file, subprocess.check_output(cmd))
         return
+    import gi
+
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GdkX11, Gtk
+
+    display = Gdk.Display.get_default()
+    if not display:
+        raise ValueError("Cannot connect to the target X11 display")
+    window = GdkX11.X11Window.foreign_new_for_display(display, int(args.window, 16))
     xlib = C.CDLL("libX11.so.6")
     xt = C.CDLL("libXtst.so.6")
     xlib.XOpenDisplay.restype = C.c_void_p

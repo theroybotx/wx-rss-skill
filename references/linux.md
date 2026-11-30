@@ -8,15 +8,42 @@
 
 例如，首次可说“读取这个 SKILL.md，在微信中找到 CVer 最新的头条并给我原文链接”。也可以说“在 CVer 里找最近一篇讲空间智能的文章，分析作者的论据，把原文保存为 Markdown”。
 
-## 桌面依赖与会话检查
+## 桌面检查失败时
 
-桌面辅助脚本使用系统 `/usr/bin/python3`、GTK 3 的 PyGObject、X11 工具和 ImageMagick。Ubuntu 对应软件包包括 `python3-gi`、`gir1.2-gtk-3.0`、`x11-utils`、`libxtst6`、`imagemagick`。正文导出需要 Python 3.10 或以上。网页正文获取和本地 HTML 转换还需要 PATH 中已有的 OpenCLI（测试版本 2.0.3）和 Node.js。
+从根目录运行 `scripts/desktop.py preflight`。`not_installed` 时，请用户自行从[微信 Linux 官网](https://linux.weixin.qq.com/)安装后重试。`login_required` 时，请用户自行打开微信客户端，扫码登录后重试。`unconfirmed` 时按具体原因处理。
 
-在根目录执行 `scripts/desktop.py preflight`。先读取返回的状态。若有候选主窗口，只依据宿主当前提供的非图像界面信息或用户当下对该窗口的明确确认，按 [Skill 入口](../SKILL.md) 的说明传入对应窗口 ID。仅在 `ready` 后进行下文的查文操作。
+请用户在**运行微信的 Ubuntu 电脑**上，以同一普通用户打开图形桌面的终端。以下命令只查看会话类型、显示地址、探测工具和根窗口信息。
 
-- `not_installed` 时结束本次任务，请用户自行从[微信 Linux 官网](https://linux.weixin.qq.com/)安装后重试。
-- `login_required` 表示已确认当前为登录页或登录已过期，请用户自行打开微信客户端，扫码登录后重试。
-- `unconfirmed` 表示尚不能确认已登录。主窗口隐藏或证据不明时，请用户自行显示已授权主窗口，确认搜索栏可用后重试。检查时不截图、不点托盘，也不收集凭据或二维码。
+```bash
+printenv XDG_SESSION_TYPE
+printenv DISPLAY
+command -v xwininfo
+xwininfo -root -stats
+```
+
+图形终端应显示 `x11`、非空的 `DISPLAY` 和 `xwininfo` 路径，最后一条应能返回根窗口信息。请在 Agent 的执行终端复查同一组命令。
+
+| 检查结果 | 用户可以怎样恢复 |
+| --- | --- |
+| `wayland` | 若已有获准的 Xorg 会话，可连接该会话。若需切换，请先保存工作并自行注销桌面，在 Ubuntu 登录页选择用户，若齿轮菜单提供 **Ubuntu on Xorg**，选中后登录。在新终端复查会话类型和根窗口。[Ubuntu 会话选择说明](https://documentation.ubuntu.com/release-notes/22.04/) |
+| `no_display` 或仅图形终端查询成功 | 用同一普通用户从查询成功的图形终端启动已授权的本地执行端，或在宿主中重新选择这个已有桌面并按提示授权。远端调用须连接这里的执行端；纯云端或无桌面容器若选不到目标桌面，请改用获授权的本地执行端。再从 Agent 终端查询根窗口。 |
+| `missing_xwininfo` | 请用户自行通过 Ubuntu 软件来源准备 `x11-utils`，再运行 `command -v xwininfo` 和根窗口查询。 |
+| `x11_query_failed` | 当前进程没能读取目标显示。若本机图形终端也失败，先确认会话是 X11 且能找到 `xwininfo`。必要时请用户保存工作后重新登录已有的 Xorg 桌面，或请桌面管理员恢复该账号的正常会话，再复查。若只有 Agent 端失败，按上面的本地执行端接入方法处理。 |
+| `window_unconfirmed` | 根窗口可读后，若微信收进托盘，请用户自行显示主窗口并确认搜索栏可用。用当前非图像观察或用户对同一可见窗口的明确确认，按 [Skill 入口](../SKILL.md) 核对窗口 ID。 |
+| `missing_desktop_dependency` | 按返回的组件名和下表准备桌面工具，在同一 Agent 终端复查。 |
+
+恢复后在 Agent 终端重新运行 `scripts/desktop.py preflight`。检查使用普通用户权限；不要猜测并覆盖 `DISPLAY`、复制授权凭据或放开 X11 的访问控制，也不要通过试点窗口或截图测试权限。
+
+## 按任务准备依赖
+
+只检查本次要用的路径。提示缺件时，请用户或管理员在目标机自行准备对应组件，再从同一执行终端复查。
+
+| 操作 | 需要的组件及复查方法 |
+| --- | --- |
+| 确认桌面、查找和复制链接 | 初始探测使用 `/usr/bin/python3` 和 `xwininfo`。确认搜索栏后，窗口输入和剪贴板还需 `xprop`（`x11-utils`）、GTK 3 的 Python 绑定与 GdkX11（`python3-gi`、`gir1.2-gtk-3.0`）、`libx11-6` 和 `libxtst6`。用 `command -v xprop` 复查工具，重新确认当前搜索栏和窗口 ID 后运行 `scripts/desktop.py preflight --search-window "$window"` 复查库。使用 `shot` 时才需要 ImageMagick 的 `import`，用 `command -v import` 检查即可。 |
+| 已核对的纯文本导出（`--text-file`） | 需要 Python 3.10 或以上，用 `python3 --version` 复查。无需 Node.js、OpenCLI 或浏览器。 |
+| 本地 HTML 转换（`--html-file`） | 另需 PATH 中已有 Node.js 及 OpenCLI（测试版本 2.0.3）。用 `node --version` 和 `command -v opencli` 复查，然后再次转换本地文件；无需浏览器连接。 |
+| 网页获取正文 | 除 Node.js 和 OpenCLI，还需其可用的浏览器连接。用户可在自己的浏览器连接就绪后重试。同一已授权客户端中若仍能核对原文，也可改走本地 HTML 或已核对的纯文本。 |
 
 ## 看见控件再操作
 
@@ -40,4 +67,4 @@ scripts/export_article.py --url "$url" --output-dir "$dir" --html-file "$work/pa
   --title "$title" --account "$account" --date "$published" --start "$first" --end "$last"
 ```
 
-OpenCLI 的网页导出需要可用的浏览器连接。导出脚本检查返回的文章状态和实际生成的文件。如果 Browser Bridge 未连接，可在仍能确认已登录的文章窗口中读取并转换正文 HTML。遇到验证页时停止并告知用户。
+导出后读回 JSON 和实际文件核对。遇到安全验证立即停止操作。付费预览、已删除或正文未加载完整时，按 [Skill 入口](../SKILL.md) 说明已核实的可见范围，保留原文链接。

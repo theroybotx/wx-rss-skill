@@ -136,6 +136,54 @@ print(json.dumps({'ok': True, 'data': [{'status': os.environ['STATUS']}]}))
         code, result = self.cli(self.edges, env=self.adapter(status=status))
         self.assertEqual(code, 1)
         self.assertEqual(result["detail"], "微信文章需要验证，已停止本次读取。")
+        self.assertEqual((result["reason"], result["url"]), ("verification_required", URL))
+        self.assertFalse(self.out.exists())
+
+    def test_access_notices_take_precedence_over_missing_metadata(self):
+        for label, reason in (
+            ("完成验证后即可继续访问", "verification_required"),
+            ("剩余内容需付费后阅读", "paid_preview"),
+            ("本文为付费内容", "paid_preview"),
+            ("该内容已被发布者删除", "deleted"),
+            ("[内容截断]", "incomplete"),
+            ("此内容因违规无法查看", "unavailable"),
+        ):
+            with self.subTest(reason=reason):
+                self.text.write_text(label, encoding="utf-8")
+                code, result = self.cli(["--text-file", str(self.text)])
+                self.assertEqual(code, 1)
+                self.assertEqual((result["status"], result["reason"], result["url"]), ("failed", reason, URL))
+                self.assertFalse(self.out.exists())
+
+    def test_accessible_paid_article_and_ordinary_mentions_can_be_saved_without_export_tools(self):
+        self.text.write_text("本文为付费内容\n正文开头\n作者讨论安全验证、文章删除和付费。\n> 付费后阅读全文\n最后一段。")
+        code, result = self.cli(["--text-file", str(self.text), *self.headers, *self.edges],
+                                env=dict(os.environ, PATH=str(self.work)))
+        self.assertEqual(code, 0, result)
+        self.assertIn("作者讨论安全验证", Path(result["path"]).read_text())
+
+    def test_missing_export_tools_are_actionable_only_for_html_and_web(self):
+        env = dict(os.environ, PATH=str(self.work))
+        for tool in ("opencli", "node"):
+            with self.subTest(tool=tool):
+                for source in ([], ["--html-file", str(self.text)]):
+                    code, result = self.cli(source, env=env)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(result["reason"], "missing_dependency")
+                    self.assertIn("command -v " + tool, result["detail"])
+                    self.assertFalse(self.out.exists())
+                if tool == "opencli":
+                    (self.work / "opencli").symlink_to(sys.executable)
+
+    def test_browser_connection_failure_has_recovery_guidance(self):
+        fake = self.work / "opencli"
+        fake.write_text("#!/bin/sh\necho '{\"ok\":false,\"error\":{\"code\":\"BROWSER_CONNECT\"}}'\nexit 1\n")
+        fake.chmod(0o700)
+        (self.work / "node").symlink_to(sys.executable)
+        code, result = self.cli([], env=dict(os.environ, PATH=str(self.work)))
+        self.assertEqual(code, 1)
+        self.assertEqual(result["reason"], "browser_unavailable")
+        self.assertIn("浏览器", result["detail"])
         self.assertFalse(self.out.exists())
 
     def test_partial_gated_failed_and_wrong_source_never_publish(self):
@@ -149,6 +197,23 @@ print(json.dumps({'ok': True, 'data': [{'status': os.environ['STATUS']}]}))
                 code, result = self.cli(self.edges, env=self.adapter(body, url, status))
                 self.assertEqual(code, 1, result)
                 self.assertFalse(self.out.exists())
+
+    @unittest.skipUnless(shutil.which("opencli") and shutil.which("node"), "HTML conversion uses OpenCLI")
+    def test_scoped_html_respects_visible_gate_outside_article(self):
+        html = self.work / "preview.html"
+        body = '<div id="js_content"><p>正文开头</p><p>最后一段。</p></div>'
+        for gate in ('<button>支付后阅读全文</button>', '<p>剩余内容需付费后阅读</p>'):
+            with self.subTest(gate=gate):
+                html.write_text(f'<div id="js_article"><h1 id="activity-name">{TITLE}</h1>{body}{gate}</div>')
+                code, result = self.cli(["--html-file", str(html), *self.headers, *self.edges])
+                self.assertEqual(code, 1)
+                self.assertEqual((result["reason"], result["url"]), ("paid_preview", URL))
+                self.assertFalse(self.out.exists())
+        html.write_text(body + '<div style="display:none"><button>支付后阅读全文</button></div>'
+                        '<div><blockquote><a>支付后阅读全文</a></blockquote></div>'
+                        '<aside><p>剩余内容需付费后阅读</p></aside>')
+        code, result = self.cli(["--html-file", str(html), *self.headers, *self.edges])
+        self.assertEqual(code, 0, result)
 
     @unittest.skipUnless(shutil.which("opencli") and shutil.which("node"), "HTML conversion uses OpenCLI")
     def test_html_keeps_images_links_lists_and_removes_page_controls(self):
