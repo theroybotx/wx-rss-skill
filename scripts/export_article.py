@@ -92,6 +92,8 @@ def download(url):
             stage,
             "--download-images",
             "false",
+            "--verification-timeout",
+            "0",
             "--window",
             "background",
             "--site-session",
@@ -108,13 +110,12 @@ def download(url):
         except json.JSONDecodeError:
             payload = None
         rows = payload.get("data") if isinstance(payload, dict) else payload
-        success = (
-            isinstance(rows, list)
-            and len(rows) == 1
-            and isinstance(rows[0], dict)
-            and rows[0].get("status") == "success"
-        )
-        if result.returncode or not success or len(files) != 1:
+        status = None
+        if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
+            status = rows[0].get("status")
+        if isinstance(status, str) and "wechat verification" in status.lower():
+            raise ValueError("微信文章需要验证，已停止本次读取。")
+        if result.returncode or status != "success" or len(files) != 1:
             detail = (result.stderr.strip() or result.stdout.strip())[-1200:]
             raise ValueError("OpenCLI 未导出单篇文章，可从已登录客户端核对正文。 " + detail)
         path = files[0]

@@ -6,6 +6,7 @@ import ctypes as C
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -18,17 +19,12 @@ def output(*args):
 
 
 def session():
-    if not os.environ.get("DISPLAY"):
-        env = output("systemctl", "--user", "show-environment")
-        for line in env.splitlines():
-            name, _, value = line.partition("=")
-            if name in ("DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE"):
-                os.environ.setdefault(name, value)
     if not os.environ.get("DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
         raise ValueError("An authorized X11 desktop session is required")
 
 
-CLASSES = {"wechat", "weixin", "wechatappex", "com.tencent.wechatappex"}
+NATIVE = {"wechat", "weixin"}
+CLASSES = NATIVE | {"wechatappex", "com.tencent.wechatappex"}
 
 
 def windows():
@@ -42,7 +38,7 @@ def windows():
                 continue  # A transient popup disappeared during enumeration.
             rows.append(
                 {
-                    "id": match[1],
+                    "id": match[1].lower(),
                     "app": match[3],
                     "width": int(match[4]),
                     "height": int(match[5]),
@@ -71,37 +67,29 @@ def valid_url(value):
     return u.path in ("/s", "/s/") and {"__biz", "mid", "idx"} <= parse_qs(u.query).keys()
 
 
-def show_main(rows):
-    if any(r["visible"] and r["app"].lower() in ("wechat", "weixin") for r in rows):
-        return
-    services = output("busctl", "--user", "--no-pager", "--no-legend", "list")
-    items = []
-    for line in services.splitlines():
-        fields = line.split()
-        if (
-            len(fields) >= 3
-            and fields[2] in ("wechat", "weixin")
-            and re.fullmatch(r"org\.kde\.StatusNotifierItem-[0-9]+-[0-9]+", fields[0])
-        ):
-            items.append(fields[0])
-    if len(items) != 1:
-        raise ValueError("Use the WeChat launcher or the existing WeChat tray icon")
-    output(
-        "gdbus",
-        "call",
-        "--session",
-        "--dest",
-        items[0],
-        "--object-path",
-        "/StatusNotifierItem",
-        "--method",
-        "org.kde.StatusNotifierItem.Activate",
-        "0",
-        "0",
-    )
-    time.sleep(0.4)
-    if not any(r["visible"] and r["app"].lower() in ("wechat", "weixin") for r in windows()):
-        raise ValueError("The tray did not reveal a visible main window")
+def preflight(search_window, login_window):
+    """Cross-check a fresh, non-image observation against visible native windows."""
+    launcher = shutil.which("wechat") or shutil.which("weixin") or shutil.which("wechat", path="/usr/bin")
+    try:
+        session()
+        rows = windows()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"status": "unconfirmed", "message": "请在已授权的 X11 桌面会话中重试。"}
+    if not (rows or launcher or search_window or login_window):
+        return {
+            "status": "not_installed",
+            "message": "请自行从微信 Linux 官网 https://linux.weixin.qq.com/ 安装微信后重试。",
+        }
+    visible = [r["id"] for r in rows if r["visible"] and r["app"].lower() in NATIVE]
+    if login_window and search_window is None and login_window.lower() in visible:
+        return {"status": "login_required", "message": "请自行打开微信客户端，扫码登录后重试。"}
+    if search_window and login_window is None and search_window.lower() in visible:
+        return {"status": "ready", "window": search_window.lower()}
+    return {
+        "status": "unconfirmed",
+        "windows": visible,
+        "message": "请自行显示已授权的微信主窗口，确认搜索栏可用后重试。",
+    }
 
 
 def write_private(path, data):
@@ -113,7 +101,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("list")
-    sub.add_parser("show", help="reveal an existing hidden native WeChat window through its tray")
+    check = sub.add_parser("preflight", help="check prerequisites without starting or operating WeChat")
+    check.add_argument(
+        "--search-window", metavar="XID", help="native window observed with a usable post-login search field"
+    )
+    check.add_argument(
+        "--login-window", metavar="XID", help="native window observed requiring login or reauthentication"
+    )
     for action in ("shot", "click", "key", "paste", "scroll", "copy-link", "selection"):
         q = sub.add_parser(action)
         q.add_argument("window", help="current WeChat window XID from list")
@@ -141,11 +135,14 @@ def main():
             )
             q.add_argument("--contains", required=True, help="expected public article title")
     args = p.parse_args()
+    if args.action == "preflight":
+        result = preflight(args.search_window, args.login_window)
+        print(json.dumps(result, ensure_ascii=False))
+        if result["status"] != "ready":
+            sys.exit(1)
+        return
     session()
     rows = windows()
-    if args.action == "show":
-        show_main(rows)
-        return
     if args.action == "list":
         print(json.dumps(rows))
         return

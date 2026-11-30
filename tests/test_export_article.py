@@ -57,6 +57,7 @@ from pathlib import Path
 args = sys.argv[1:]
 assert args[:2] == ['weixin', 'download']
 assert args[args.index('--download-images')+1] == 'false'
+assert args[args.index('--verification-timeout')+1] == '0'
 assert args[args.index('--keep-tab')+1] == 'false'
 article = Path(args[args.index('--output')+1]) / '嵌套目录' / '文章.md'
 article.parent.mkdir()
@@ -128,6 +129,13 @@ print(json.dumps({'ok': True, 'data': [{'status': os.environ['STATUS']}]}))
         self.assertEqual(code, 3, result)
         self.assertEqual(result["status"], "needs_verification")
         self.assertEqual(result["last"], "最后一段。")
+        self.assertFalse(self.out.exists())
+
+    def test_browser_verification_stops_without_desktop_fallback(self):
+        status = "failed — WeChat verification did not clear within 0s; open the page in Chrome, complete verification, then retry"
+        code, result = self.cli(self.edges, env=self.adapter(status=status))
+        self.assertEqual(code, 1)
+        self.assertEqual(result["detail"], "微信文章需要验证，已停止本次读取。")
         self.assertFalse(self.out.exists())
 
     def test_partial_gated_failed_and_wrong_source_never_publish(self):
