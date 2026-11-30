@@ -17,6 +17,40 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
+class ExportFailure(ValueError):
+    def __init__(self, reason, url, detail):
+        super().__init__(detail)
+        self.result = {"status": "failed", "reason": reason, "url": url, "detail": detail}
+
+
+ACCESS_NOTICES = {
+    "verification_required": ("环境异常", "完成验证后即可继续访问"),
+    "paid_preview": ("支付后阅读全文", "付费后阅读全文", "剩余内容需付费后阅读"),
+    "deleted": ("该内容已被发布者删除",),
+    "unavailable": ("此内容因违规无法查看", "此内容暂时无法查看"),
+    "incomplete": ("内容加载失败", "点击展开全文", "展开阅读全文", "[内容截断]"),
+}
+ACCESS_DETAILS = {
+    "verification_required": "微信文章需要验证，已停止本次读取。",
+    "paid_preview": "当前只能阅读付费预览，未生成全文文件。请通过原文链接查看可读范围。",
+    "deleted": "原文显示内容已被发布者删除，未生成全文文件。",
+    "unavailable": "微信提示原文当前不可查看，未生成全文文件。",
+    "incomplete": "正文未加载完整或已被截断，未生成全文文件。",
+}
+PAID_LABEL = "本文为付费内容"
+
+
+def export_tool(name, url):
+    path = shutil.which(name)
+    if not path:
+        raise ExportFailure(
+            "missing_dependency", url,
+            f"执行导出的环境缺少 {name}。请自行配置后在同一终端用 command -v {name} 确认，再重试；"
+            "已核对的纯文本仍可导出。",
+        )
+    return path
+
+
 def article_key(url):
     if not url or re.search(r"[\s<>\\\x00-\x1f]", url):
         raise ValueError("原文链接含无效字符")
@@ -80,10 +114,10 @@ def read_download(text):
     )
 
 
-def download(url):
+def download(url, executable):
     with tempfile.TemporaryDirectory(prefix="wechat-article-") as stage:
         cmd = [
-            "opencli",
+            executable,
             "weixin",
             "download",
             "--url",
@@ -114,9 +148,20 @@ def download(url):
         if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
             status = rows[0].get("status")
         if isinstance(status, str) and "wechat verification" in status.lower():
-            raise ValueError("微信文章需要验证，已停止本次读取。")
+            raise ExportFailure("verification_required", url, ACCESS_DETAILS["verification_required"])
+        if status in ("failed — no content", "failed — no title"):
+            raise ExportFailure("incomplete", url, "网页未返回可核对的文章。请在仍已确认的微信原文窗口查看"
+                                "实际提示及可读范围。")
         if result.returncode or status != "success" or len(files) != 1:
             detail = (result.stderr.strip() or result.stdout.strip())[-1200:]
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if ((isinstance(error, dict) and error.get("code") == "BROWSER_CONNECT")
+                    or "BROWSER_CONNECT" in result.stderr or "browser bridge extension not connected" in detail.lower()):
+                raise ExportFailure(
+                    "browser_unavailable", url,
+                    "OpenCLI 无法连接浏览器。请打开已授权的浏览器；使用 Browser Bridge 时确认扩展已启用，"
+                    "再重试。也可从已核对的微信文章窗口读取正文。",
+                )
             raise ValueError("OpenCLI 未导出单篇文章，可从已登录客户端核对正文。 " + detail)
         path = files[0]
         if path.is_symlink() or not path.resolve().is_relative_to(Path(stage).resolve()):
@@ -124,14 +169,12 @@ def download(url):
         return read_download(path.read_text(encoding="utf-8-sig"))
 
 
-def clipboard_html(path, url):
-    executable = shutil.which("opencli")
-    if not executable:
-        raise ValueError("HTML 转换需要先安装 OpenCLI")
+def clipboard_html(path, url, executable):
     converter = Path(__file__).with_name("clipboard_markdown.cjs")
+    labels = [label for group in ACCESS_NOTICES.values() for label in group] + [PAID_LABEL]
     with path.open("rb") as html:
         result = subprocess.run(
-            ["node", str(converter), executable, url],
+            ["node", str(converter), executable, url, json.dumps(labels, ensure_ascii=False)],
             stdin=html,
             text=True,
             capture_output=True,
@@ -141,9 +184,8 @@ def clipboard_html(path, url):
     if result.returncode:
         raise ValueError("HTML 转换失败。 " + result.stderr[-1200:].strip())
     data = json.loads(result.stdout)
-    return Article(data["title"], data["account"], data["date"], data["author"], url, data["body"]), data[
-        "scoped"
-    ]
+    article = Article(data["title"], data["account"], data["date"], data["author"], url, data["body"])
+    return article, data["scoped"], data["notices"]
 
 
 def visible(line):
@@ -154,7 +196,23 @@ def visible(line):
     return line.replace("**", "").replace("__", "").replace("\x60", "").strip()
 
 
-def verified_body(body, start, end, desktop):
+def check_access(article, url, notices):
+    labels = set(notices)
+    labels.add(article.title.strip())
+    # Compare complete UI labels; mentioning payment in prose or quoting a notice is allowed.
+    for line in article.body.splitlines():
+        if not line.lstrip().startswith((">", "`")):
+            labels.add(visible(line).replace(r"\[", "[").replace(r"\]", "]"))
+    for reason, markers in ACCESS_NOTICES.items():
+        if not labels.isdisjoint(markers):
+            raise ExportFailure(reason, url, ACCESS_DETAILS[reason])
+    if PAID_LABEL in labels and (not article.body.strip() or visible(article.body) == PAID_LABEL):
+        raise ExportFailure("paid_preview", url, ACCESS_DETAILS["paid_preview"])
+    if not article.body.strip():
+        raise ExportFailure("incomplete", url, "未取得可核对的正文，未生成全文文件。")
+
+
+def verified_body(body, start, end, desktop, url):
     lines = body.splitlines()
     starts = [
         i
@@ -164,15 +222,15 @@ def verified_body(body, start, end, desktop):
     ends = [
         i for i, line in enumerate(lines) if visible(line).endswith(end) or line.strip().endswith(end)
     ]
+    if not starts or not ends:
+        raise ExportFailure("incomplete", url, "正文缺少独立核对的首尾，无法确认完整性，未生成全文文件。")
     if desktop:
         if len(starts) != 1 or len(ends) != 1 or starts[0] > ends[0]:
             raise ValueError("正文首尾缺失、重复或顺序不符，请核对文章并选择唯一边界")
         return "\n".join(lines[starts[0] : ends[0] + 1])
     content = [i for i, line in enumerate(lines) if visible(line) and line.strip() not in {"---", "***"}]
     if (
-        not starts
-        or not ends
-        or starts[0] > ends[-1]
+        starts[0] > ends[-1]
         or (content and (starts[0] > content[0] or ends[-1] < content[-1]))
     ):
         raise ValueError("提取到的正文首尾与独立核对的原文不符")
@@ -234,6 +292,7 @@ def main():
     args = parser.parse_args()
     key = article_key(args.url)
     clip_outside = bool(args.text_file)
+    notices = ()
     if args.text_file:
         article = Article(
             args.title,
@@ -244,13 +303,17 @@ def main():
             args.text_file.read_text(encoding="utf-8-sig").strip("\n"),
         )
     else:
+        executable = export_tool("opencli", args.url)
+        export_tool("node", args.url)
         if args.html_file:
-            article, scoped = clipboard_html(args.html_file, args.url)
+            article, scoped, notices = clipboard_html(args.html_file, args.url, executable)
             clip_outside = not scoped
         else:
-            article = download(args.url)
+            article = download(args.url, executable)
         if article_key(article.url) != key:
             raise ValueError("OpenCLI 导出链接与所请求的文章不符")
+    check_access(article, args.url, notices)
+    if not args.text_file:
         for field in ("title", "account", "author"):
             expected = getattr(args, field)
             found = getattr(article, field)
@@ -278,27 +341,6 @@ def main():
         for value in (article.title, article.account, article.date, article.author or "-")
     ):
         raise ValueError("标题、公众号、署名和日期必须为单行文本")
-    if not article.body.strip():
-        raise ValueError("正文为空")
-    issues = {
-        "环境异常",
-        "完成验证后即可继续访问",
-        "该内容已被发布者删除",
-        "此内容因违规无法查看",
-        "本文为付费内容",
-        "支付后阅读全文",
-        "付费后阅读全文",
-        "内容加载失败",
-        "此内容暂时无法查看",
-        "点击展开全文",
-        "展开阅读全文",
-        "[内容截断]",
-        "剩余内容需付费后阅读",
-    }
-    if visible(article.title) in issues or any(
-        visible(line) in issues for line in article.body.splitlines()
-    ):
-        raise ValueError("读取到验证页、访问提示或未加载的正文")
     info = {"title": article.title, "account": article.account, "date": article.date, "url": article.url}
     if not args.start.strip() or not args.end.strip():
         body_lines = [visible(line) for line in article.body.splitlines() if visible(line)]
@@ -315,7 +357,7 @@ def main():
             )
         )
         return 3
-    article.body = verified_body(article.body, args.start.strip(), args.end.strip(), clip_outside)
+    article.body = verified_body(article.body, args.start.strip(), args.end.strip(), clip_outside, args.url)
     path, status = publish(article, args.output_dir.resolve())
     print(json.dumps(dict(info, status=status, path=str(path)), ensure_ascii=False))
     return 0
@@ -324,6 +366,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except ExportFailure as exc:
+        print(json.dumps(exc.result, ensure_ascii=False), file=sys.stderr)
+        sys.exit(1)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({"status": "failed", "detail": str(exc)}, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)

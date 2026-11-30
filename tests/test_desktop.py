@@ -13,6 +13,22 @@ OLD_LINK = "https://mp.weixin.qq.com/s/previous_article"
 NEW_LINK = "https://mp.weixin.qq.com/s/current_article"
 
 
+class ScreenshotDependencyTest(unittest.TestCase):
+    def test_only_screenshot_requires_imagemagick(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        window = {"id": WINDOW, "app": "WeChatAppEx", "visible": True}
+        with (patch.dict("os.environ", {"DISPLAY": ":synthetic", "XDG_SESSION_TYPE": "x11"}),
+              patch.dict(main.__globals__, windows=lambda: [window], geometry=lambda _: (0, 0, 900, 800)),
+              patch.object(sys, "argv", [str(SCRIPT), "shot", WINDOW, "unused.png"]),
+              patch("shutil.which", return_value=None) as which,
+              patch("subprocess.check_output", side_effect=AssertionError("unexpected capture")),
+              self.assertRaises(ValueError) as error):
+            main()
+        which.assert_called_once_with("import")
+        for detail in ("ImageMagick", "宿主", "command -v import"):
+            self.assertIn(detail, str(error.exception))
+
+
 class CopyLinkTest(unittest.TestCase):
     def run_copy_link(self, copied_link, stdout):
         current_text = OLD_LINK
